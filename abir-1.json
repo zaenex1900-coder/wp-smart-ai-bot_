@@ -1,0 +1,151 @@
+const http = require('http');
+const { Client, LocalAuth } = require('whatsapp-web.js');
+const qrcode = require('qrcode-terminal');
+const { GoogleGenAI } = require('@google/genai');
+
+// কনফিগারেশন ও ভেরিয়েবল
+const PORT = process.env.PORT || 3000;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
+const MODEL_NAME = 'gemini-2.5-flash';
+const MAX_HISTORY_TURNS = 12; // প্রতি ইউজারের শেষ ১২টি মেসেজ-রিপ্লাই মনে রাখবে
+
+if (!GEMINI_API_KEY) {
+  console.error('Error: GEMINI_API_KEY environment variable সেট করা নেই।');
+  process.exit(1);
+}
+
+const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+
+// ইউজারভিত্তিক চ্যাট হিস্ট্রি সংরক্ষণ (RAM-এ)
+const userSessions = new Map();
+
+function getUserHistory(chatId) {
+  if (!userSessions.has(chatId)) {
+    userSessions.set(chatId, []);
+  }
+  return userSessions.get(chatId);
+}
+
+function appendToHistory(chatId, role, text) {
+  const history = getUserHistory(chatId);
+  history.push({
+    role,
+    parts: [{ text }]
+  });
+  // মেমোরি অপটিমাইজেশনের জন্য পুরনো মেসেজ ট্রিম করা
+  if (history.length > MAX_HISTORY_TURNS * 2) {
+    history.splice(0, history.length - MAX_HISTORY_TURNS * 2);
+  }
+}
+
+async function generateAIReply(chatId, incomingText) {
+  appendToHistory(chatId, 'user', incomingText);
+  const history = getUserHistory(chatId);
+
+  const response = await ai.models.generateContent({
+    model: MODEL_NAME,
+    contents: history,
+    config: {
+      systemInstruction:
+        'তুমি একটি বন্ধুত্বপূর্ণ, বুদ্ধিমান এবং সাহায্যকারী WhatsApp AI সহকারী। ব্যবহারকারী যে ভাষায় (বাংলা, ইংরেজি বা মিশ্রণে) কথা বলবে, সেই ভাষায় সংক্ষিপ্ত, স্পষ্ট ও স্বাভাবিক উত্তর দেবে। অপ্রয়োজনীয় বড় ভূমিকা এড়িয়ে চলবে।'
+    }
+  });
+
+  const replyText = (response.text || '').trim();
+  if (replyText) {
+    appendToHistory(chatId, 'model', replyText);
+  }
+  return replyText;
+}
+
+// ক্লাউড হোস্টিংয়ের জন্য হালকা HTTP Health Check সার্ভার
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify({ status: 'ok', service: 'wp-smart-ai-bot' }));
+});
+
+server.listen(PORT, () => {
+  console.log(`Health server listening on port ${PORT}`);
+});
+
+// WhatsApp Client ইনিশিয়ালাইজেশন
+const client = new Client({
+  authStrategy: new LocalAuth({ dataPath: '.wwebjs_auth' }),
+  puppeteer: {
+    headless: true,
+    args: [
+      '--no-sandbox',
+      '--disable-setuid-sandbox',
+      '--disable-dev-shm-usage',
+      '--disable-gpu',
+      '--no-zygote'
+    ]
+  }
+});
+
+client.on('qr', (qr) => {
+  console.log('\n=== WhatsApp QR কোড (Linked Devices থেকে স্ক্যান করুন) ===');
+  qrcode.generate(qr, { small: true });
+});
+
+client.on('authenticated', () => {
+  console.log('WhatsApp সেশন অথেনটিকেটেড হয়েছে।');
+});
+
+client.on('auth_failure', (msg) => {
+  console.error('অথেনটিকেশন ব্যর্থ:', msg);
+});
+
+client.on('ready', () => {
+  console.log('WP Smart AI Bot সফলভাবে চালু হয়েছে এবং অফলাইনেও মেসেজের উত্তর দেবে!');
+});
+
+client.on('disconnected', (reason) => {
+  console.warn('WhatsApp ডিসকানেক্ট হয়েছে:', reason);
+  setTimeout(() => {
+    client.initialize().catch((err) => console.error('Reconnect error:', err));
+  }, 5000);
+});
+
+client.on('message', async (msg) => {
+  try {
+    // নিজের পাঠানো মেসেজ, স্ট্যাটাস বা গ্রুপ চ্যাট এড়িয়ে যাওয়া
+    if (msg.fromMe || msg.isStatus || msg.from.endsWith('@g.us')) return;
+
+    const text = (msg.body || '').trim();
+    if (!text) return;
+
+    // চ্যাট হিস্ট্রি রিসেট কমান্ড
+    if (text.toLowerCase() === '/reset') {
+      userSessions.delete(msg.from);
+      await msg.reply('আমাদের আগের কথোপকথনের হিস্ট্রি রিসেট করা হয়েছে। নতুন করে শুরু করি!');
+      return;
+    }
+
+    const chat = await msg.getChat();
+    await chat.sendStateTyping();
+
+    const reply = await generateAIReply(msg.from, text);
+    await chat.clearState();
+
+    if (reply) {
+      await msg.reply(reply);
+    }
+  } catch (err) {
+    console.error('Message handling error:', err);
+  }
+});
+
+// গ্লোবাল প্রসেস এরর হ্যান্ডলার
+process.on('unhandledRejection', (reason) => {
+  console.error('Unhandled Rejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+  console.error('Uncaught Exception:', err);
+});
+
+client.initialize().catch((err) => {
+  console.error('Client init error:', err);
+  process.exit(1);
+});
